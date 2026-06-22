@@ -1183,6 +1183,9 @@ class LTXDirector(io.ComfyNode):
                 MotionGuideData.Output(display_name="motion_guide_data"),
                 io.Float.Output(display_name="frame_rate", tooltip="The frame rate used for the timeline."),
                 io.Audio.Output(display_name="combined_audio", tooltip="Combined timeline audio layout."),
+                io.Conditioning.Output(display_name="negative"),
+                io.Int.Output(display_name="clean_latent_frames"),
+                io.Int.Output(display_name="clean_pixel_frames"),
             ],
         )
 
@@ -1563,7 +1566,15 @@ class LTXDirector(io.ComfyNode):
         guide_data["duration_frames"] = duration_frames
         guide_data["resize_method"] = resize_method
 
-        return io.NodeOutput(patched, conditioning, latent, audio_latent, guide_data, motion_guide_data, float(frame_rate), audio_out)
+        # --- MSR output additions (Ghost Mask path; the MSR engine may override these in 3b-ii) ---
+        clean_pixel_frames = duration_frames + 1
+        clean_latent_frames = ((clean_pixel_frames - 1) // 8) + 1
+        if negative is not None:
+            conditioning_neg = negative
+        else:
+            conditioning_neg = clip.encode_from_tokens_scheduled(clip.tokenize(""))
+
+        return io.NodeOutput(patched, conditioning, latent, audio_latent, guide_data, motion_guide_data, float(frame_rate), audio_out, conditioning_neg, clean_latent_frames, clean_pixel_frames)
 
 
 NODE_CLASS_MAPPINGS = {

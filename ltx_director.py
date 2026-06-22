@@ -1395,9 +1395,216 @@ class LTXDirector(io.ComfyNode):
         else:
             latent = optional_latent
 
-        patched, conditioning = _encode_relay(
-            model, clip, latent, global_prompt, local_prompts, segment_lengths, epsilon,
-        )
+        # --- MSR character parse: pull character slots from timeline_data (inert if none) ---
+        char_images, char_slot_images = [], []
+        char1_val = char2_val = char3_val = ""
+        try:
+            _ct = json.loads(timeline_data) if timeline_data else {}
+            _characters = _ct.get("characters", [])
+            if len(_characters) > 0: char1_val = _characters[0].get("description", "")
+            if len(_characters) > 1: char2_val = _characters[1].get("description", "")
+            if len(_characters) > 2: char3_val = _characters[2].get("description", "")
+            for _char_info in _characters:
+                _images_list = _char_info.get("images", [])
+                _legacy = _char_info.get("imageB64", "")
+                if _legacy and not _images_list:
+                    _images_list = [{"b64": _legacy, "name": _char_info.get("fileName", "")}]
+                _slot = []
+                for _img in _images_list:
+                    _t = _load_image_source(_img.get("b64", ""), _img.get("name", ""))
+                    char_images.append(_t); _slot.append(_t)
+                char_slot_images.append(_slot)
+        except Exception as e:
+            log.warning("[LTXDirector] MSR character parse failed: %s", e)
+
+        # @char text-substitution only in Ghost Mask; MSR Prefix keeps tags for the image path
+        if reference_mode == "Licon MSR (Prefix)":
+            processed_global, processed_local = global_prompt, local_prompts
+        else:
+            processed_global, processed_local = _preprocess_prompts_with_characters(
+                global_prompt, local_prompts, char1_val, char2_val, char3_val
+            )
+
+        # --- clean-region frame counts (engine reads these) ---
+        clean_pixel_frames = duration_frames + 1
+        clean_latent_frames = ((clean_pixel_frames - 1) // 8) + 1
+
+        # If no global prompt was entered, fall back to the first timeline/local prompt as
+        # the global anchor (restores prior behaviour; avoids an empty tail segment in the
+        # relay, which would otherwise trip the 'segment missing a prompt' guard).
+        if not (processed_global or "").strip() and processed_local:
+            processed_global = processed_local.split("|")[0].strip()
+
+        # ====== LICON MSR DIRECTOR ENGINE (relay-aware) ======
+        # Axis separation, so the relay and IC-LoRA never fight over the same bookkeeping:
+        #   - Character slots  -> IDENTITY. Built into the IC-LoRA slideshow AND pinned as
+        #                          one identity keyframe each (the MSR LoRA's job).
+        #   - Timeline images  -> SCENE/background. The first seeds the slideshow's background
+        #                          slot; every timeline image is also pinned at its own
+        #                          frame_idx as a positional scene reference.
+        #   - Timeline text    -> the relay's per-segment attention mask over the clean region.
+        # The relay conditioning is encoded FIRST, then threaded THROUGH the IC-LoRA guide
+        # calls, so keyframe metadata + guide_attention_entries land on the real conditioning
+        # natively. The Director bakes everything it conditions on, so the relay mask length
+        # stays self-consistent with the latent and nothing downstream needs to add frames.
+        if reference_mode == "Licon MSR (Prefix)":
+            if vae is None:
+                raise ValueError("Licon MSR (Prefix) mode requires connecting the VAE to LTX Director!")
+
+            from nodes import NODE_CLASS_MAPPINGS
+            IC_Lora_Guide_Class = NODE_CLASS_MAPPINGS.get("LTXAddVideoICLoRAGuide")
+            if IC_Lora_Guide_Class is None:
+                raise ValueError("LTXAddVideoICLoRAGuide node not found! Please install the ComfyUI-LTXVideo repository.")
+
+            # 1. Identity references. In MSR the reference IMAGE drives identity, so we
+            #    honour the @charN tags by selecting ONLY the slots the prompt references.
+            #    @char1/@character1 -> slot 0, @char2 -> slot 1, @char3 -> slot 2.
+            #    No tag referenced (or referenced slots empty) -> use every filled slot.
+            _prompt_text = (global_prompt or "") + " " + (local_prompts or "")
+            _tag_pairs = [("@character1", "@char1"), ("@character2", "@char2"), ("@character3", "@char3")]
+            _referenced_slots = [i for i, tags in enumerate(_tag_pairs) if any(t in _prompt_text for t in tags)]
+            _selected = []
+            for _slot in _referenced_slots:
+                if _slot < len(char_slot_images):
+                    _selected.extend(char_slot_images[_slot])
+            if not _selected:
+                _selected = char_images  # fallback: no tags, or tagged slots had no image
+            log.info("[PromptRelay] MSR slideshow subjects: referenced slots=%s, images=%d", _referenced_slots, len(_selected))
+            identity_images = [
+                _resize_image(c, derived_w, derived_h, resize_method, divisible_by)
+                for c in _selected
+            ]
+
+            # 2. Scene references: every timeline image (already loaded/resized into guide_data
+            #    upstream). Snapshot them, then clear guide_data so the downstream LTXDirectorGuide
+            #    is a no-op -- the Director bakes them itself for a self-consistent latent length.
+            scene_images = list(guide_data["images"])
+            scene_frames = list(guide_data["insert_frames"])
+            scene_strengths = list(guide_data["strengths"])
+            guide_data = {"images": [], "insert_frames": [], "strengths": [], "frame_rate": float(frame_rate)}
+
+            # 3. Slideshow background slide = first timeline image, else black.
+            if scene_images:
+                bg_slide = scene_images[0]
+                if bg_slide.shape[1] != derived_h or bg_slide.shape[2] != derived_w:
+                    bg_slide = _resize_image(bg_slide, derived_w, derived_h, resize_method, divisible_by)
+            else:
+                bg_slide = torch.zeros((1, derived_h, derived_w, 3), dtype=torch.float32)
+
+            # 4. Build the slideshow exactly like Licon MSR: characters then background,
+            #    distributed across MSR_PREFIX_FRAMES.
+            slideshow_sources = identity_images + [bg_slide]
+            base_count = MSR_PREFIX_FRAMES // len(slideshow_sources)
+            remainder = MSR_PREFIX_FRAMES % len(slideshow_sources)
+            slideshow_tensors = []
+            for index, src_img in enumerate(slideshow_sources):
+                repeats = base_count + (1 if index < remainder else 0)
+                slideshow_tensors.extend([src_img[0]] * repeats)
+            slideshow_video = torch.stack(slideshow_tensors)
+
+            # 5. PER-STAGE reference handoff. In two-stage pipelines the references must be
+            #    (re)encoded at EACH stage's resolution; a footprint baked here at full res breaks
+            #    when scale_by shrinks the latent downstream. So the Director no longer injects --
+            #    it hands the raw full-res slideshow + keyframe images to LTXDirectorGuide, which
+            #    encodes and injects them at its own resolution. The length budget is purely
+            #    TEMPORAL (scale-invariant): LTXVCropGuides always trims the slideshow's temporal
+            #    footprint (prefix_latents), so the guide node pads the generated region so that
+            #    (pad + keyframes) == prefix_latents at whatever resolution it runs.
+            keyframe_images = slideshow_sources          # chars + bg (same set as the slideshow)
+            num_keyframes = len(keyframe_images)
+            prefix_latents = ((MSR_PREFIX_FRAMES - 1) // 8) + 1
+            tail_latents = prefix_latents                 # pad + keyframes, filled in per stage
+            total_runtime_latents = clean_latent_frames + tail_latents
+            tail_pixels = tail_latents * 8
+
+            # 6. Relay conditioning over the runtime length. This is temporal, so the mask is
+            #    valid at every stage regardless of scale_by: clean -> locals, tail -> global.
+            local_part = processed_local.strip() if processed_local.strip() else processed_global
+            clean_lengths = segment_lengths.strip() if segment_lengths.strip() else str(duration_frames)
+            injected_local = f"{local_part} | {processed_global}"
+            injected_lengths = f"{clean_lengths},{tail_pixels}"
+
+            dummy_full = {"samples": torch.zeros(
+                [1, 128, total_runtime_latents, derived_h // 32, derived_w // 32],
+                device=comfy.model_management.intermediate_device(),
+            )}
+
+            # FALLBACK (relay vs LoRA attention conflict): replace the next call with
+            #     patched = model.clone()
+            #     conditioning = clip.encode_from_tokens_scheduled(clip.tokenize(processed_global))
+            patched, conditioning = _encode_relay(
+                model, clip, dummy_full, processed_global, injected_local, injected_lengths, epsilon
+            )
+
+            if negative is None:
+                neg_tokens = clip.tokenize("worst quality, blurry, low resolution, jittery, low geometry, bad details")
+                conditioning_neg = clip.encode_from_tokens_scheduled(neg_tokens)
+            else:
+                conditioning_neg = negative
+
+            # 7. Clean base latent: the TRUE clean region only (C frames), at full target res.
+            #    LTXDirectorGuide scales it per stage, pads it, and appends the keyframes.
+            latent = {
+                "samples": torch.zeros([1, 128, clean_latent_frames, derived_h // 32, derived_w // 32], device=comfy.model_management.intermediate_device()),
+                "noise_mask": torch.ones((1, 1, clean_latent_frames, derived_h // 32, derived_w // 32), dtype=torch.float32, device=comfy.model_management.intermediate_device()),
+            }
+
+            # 8. Hand the RAW full-res references to the guide node via guide_data (no new socket).
+            #    Each stage VAE-encodes them at its own scale, so Stage 2 sees full-res detail.
+            guide_data = {
+                "images": [], "insert_frames": [], "strengths": [], "frame_rate": float(frame_rate),
+                "msr": {
+                    "slideshow": slideshow_video,        # [F, H, W, 3] full-res montage
+                    "keyframes": keyframe_images,         # list of [1, H, W, 3] full-res refs
+                    "prefix_latents": int(prefix_latents),
+                    "strength": float(reference_strength),
+                    "downscale": float(MSR_LATENT_DOWNSCALE),
+                    "clean_latent_frames": int(clean_latent_frames),
+                },
+            }
+
+            total_latents = total_runtime_latents         # clean + prefix (what the sampler sees)
+
+            log.info(
+                "[PromptRelay] Licon MSR Engine (per-stage): clean=%d, tail=%d (prefix), "
+                "%d keyframes handed to LTXDirectorGuide for per-resolution injection.",
+                clean_latent_frames, tail_latents, num_keyframes,
+            )
+        else: # Standard "Ghost Mask (End)"
+            total_latents = clean_latent_frames + len(char_images)
+            
+            if char_images:
+                for i, single_ref in enumerate(char_images):
+                    ref_tensor = _resize_image(single_ref, derived_w, derived_h, resize_method, divisible_by)
+                    if img_compression > 0:
+                        ref_tensor = _compress_image(ref_tensor, img_compression)
+                    guide_data["images"].append(ref_tensor)
+                    insert_point = (clean_latent_frames + i) * 8
+                    guide_data["insert_frames"].append(insert_point)
+                    guide_data["strengths"].append(float(reference_strength))
+
+            dummy_latent = {"samples": torch.zeros([1, 128, total_latents, derived_h // 32, derived_w // 32], device=comfy.model_management.intermediate_device())}
+
+            patched, conditioning = _encode_relay(
+                model, clip, dummy_latent, processed_global, processed_local, segment_lengths, epsilon,
+            )
+            
+            if optional_latent is None:
+                latent = {
+                    "samples": torch.zeros([1, 128, total_latents, derived_h // 32, derived_w // 32], device=comfy.model_management.intermediate_device()),
+                    "noise_mask": torch.ones((1, 1, total_latents, derived_h // 32, derived_w // 32), dtype=torch.float32, device=comfy.model_management.intermediate_device())
+                }
+            else:
+                latent = optional_latent
+                
+            if negative is None:
+                neg_tokens = clip.tokenize("worst quality, blurry, low resolution, jittery, low geometry, bad details")
+                conditioning_neg = clip.encode_from_tokens_scheduled(neg_tokens)
+            else:
+                conditioning_neg = negative
+
+        # Re-sync the audio/retake tail to the engine's true latent length
+        ltxv_length = ((total_latents - 1) * 8) + 1
 
         # --- Build Audio Output ---
         audio_out = _build_combined_audio(timeline_data, start_frame, ltxv_length, float(frame_rate), override_audio=override_audio)
@@ -1565,14 +1772,6 @@ class LTXDirector(io.ComfyNode):
         guide_data["start_frame"] = start_frame
         guide_data["duration_frames"] = duration_frames
         guide_data["resize_method"] = resize_method
-
-        # --- MSR output additions (Ghost Mask path; the MSR engine may override these in 3b-ii) ---
-        clean_pixel_frames = duration_frames + 1
-        clean_latent_frames = ((clean_pixel_frames - 1) // 8) + 1
-        if negative is not None:
-            conditioning_neg = negative
-        else:
-            conditioning_neg = clip.encode_from_tokens_scheduled(clip.tokenize(""))
 
         return io.NodeOutput(patched, conditioning, latent, audio_latent, guide_data, motion_guide_data, float(frame_rate), audio_out, conditioning_neg, clean_latent_frames, clean_pixel_frames)
 

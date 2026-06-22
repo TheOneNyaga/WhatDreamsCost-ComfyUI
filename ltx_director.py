@@ -32,6 +32,14 @@ from .patches import detect_model_type, apply_patches
 
 log = logging.getLogger(__name__)
 
+# --- Licon MSR engine fixed parameters (were node widgets; hardcoded for a clean UI) ---
+# Slideshow length. 41 is the Licon training default (valid: 17 / 25 / 33 / 41).
+MSR_PREFIX_FRAMES = 41
+# latent_downscale_factor for the IC-LoRA reference frames. Tied to how the MSR LoRA was
+# trained; Licon MSR V1 uses full-resolution references (1.0). This is INDEPENDENT of any
+# multi-stage scale_by / x2 upscaling, which LTXDirectorGuide handles downstream.
+MSR_LATENT_DOWNSCALE = 1.0
+
 # Setup global event loop exception handler to silence ConnectionResetError (WinError 10054/10053) on Windows
 try:
     loop = None
@@ -836,6 +844,216 @@ def _encode_relay(model, clip, latent, global_prompt, local_prompts, segment_len
     return patched, conditioning
 
 
+def _preprocess_prompts_with_characters(global_prompt, local_prompts, char1="", char2="", char3=""):
+    """Invisibly swaps out @character1/@char1 tags with their high-fidelity VLM descriptions."""
+    gp = global_prompt
+    char1 = char1 if char1 else ""
+    char2 = char2 if char2 else ""
+    char3 = char3 if char3 else ""
+    
+    # Process Global Prompt
+    for tag in ["@character1", "@char1"]:
+        if tag in gp:
+            gp = gp.replace(tag, char1)
+    for tag in ["@character2", "@char2"]:
+        if tag in gp:
+            gp = gp.replace(tag, char2)
+    for tag in ["@character3", "@char3"]:
+        if tag in gp:
+            gp = gp.replace(tag, char3)
+            
+    # Process Local Timeline Prompts
+    locals_list = [p.strip() for p in local_prompts.split("|")] if local_prompts else []
+    processed_locals = []
+    for lp in locals_list:
+        for tag in ["@character1", "@char1"]:
+            if tag in lp:
+                lp = lp.replace(tag, char1)
+        for tag in ["@character2", "@char2"]:
+            if tag in lp:
+                lp = lp.replace(tag, char2)
+        for tag in ["@character3", "@char3"]:
+            if tag in lp:
+                lp = lp.replace(tag, char3)
+        processed_locals.append(lp)
+        
+    return gp, " | ".join(processed_locals)
+
+
+def _format_timeline_to_text(global_prompt, duration_frames, frame_rate, epsilon, 
+                             custom_width, custom_height, resize_method,
+                             timeline_data, local_prompts, segment_lengths, guide_strength):
+    lines = []
+    lines.append("LTX Director Timeline Export")
+    lines.append("============================")
+    lines.append("")
+    lines.append("=== Global Parameters ===")
+    lines.append(f"Global Prompt:\n{global_prompt}\n")
+    
+    fr = float(frame_rate) if frame_rate else 24.0
+    if fr <= 0: fr = 24.0
+    
+    lines.append(f"Duration: {duration_frames} frames ({(duration_frames / fr):.2f}s @ {fr} FPS)")
+    lines.append(f"Epsilon (Penalty Decay): {epsilon}")
+    
+    if custom_width > 0 or custom_height > 0:
+        lines.append(f"Target Dimensions: {custom_width}x{custom_height} (Resize Method: {resize_method})")
+    else:
+        lines.append("Target Dimensions: Auto (Based on first image)")
+        
+    lines.append("")
+    lines.append("=== Timeline Segments ===")
+    
+    # --- 1. Text Prompts (Extracted from direct inputs) ---
+    locals_list = [p.strip() for p in local_prompts.split("|")] if local_prompts else []
+    lengths_list = [l.strip() for l in segment_lengths.split(",")] if segment_lengths else []
+    
+    if locals_list and any(locals_list):
+        lines.append("\n--- Text Prompts ---")
+        current_frame = 0.0
+        for i, prompt in enumerate(locals_list):
+            try:
+                len_f = float(lengths_list[i]) if i < len(lengths_list) and lengths_list[i] else 0.0
+            except ValueError:
+                len_f = 0.0
+            
+            start_f = current_frame
+            end_f = start_f + len_f
+            
+            start_s = start_f / fr
+            end_s = end_f / fr
+            len_s = len_f / fr
+            
+            lines.append(f"\n[Prompt {i+1}]")
+            lines.append(f"Time: {start_s:.2f}s - {end_s:.2f}s (Duration: {len_s:.2f}s)")
+            lines.append(f"Frames: {start_f:.1f} - {end_f:.1f} (Length: {len_f:.1f})")
+            lines.append(f"Prompt:\n{prompt}")
+            lines.append("-" * 40)
+            
+            current_frame += len_f
+            
+    # --- 2. Images & Audio (Extracted from JSON) ---
+    try:
+        tdata = json.loads(timeline_data) if timeline_data else {}
+        segs = tdata.get("segments", [])
+        
+        img_segs = [s for s in segs if s.get("type", "image") == "image"]
+        img_segs.sort(key=lambda s: float(s.get("start", 0)))
+        if img_segs:
+            lines.append("\n--- Image Guides ---")
+            strengths = [float(x.strip()) for x in guide_strength.split(",")] if guide_strength and guide_strength.strip() else []
+            for i, seg in enumerate(img_segs):
+                start_f = float(seg.get("start", 0))
+                start_s = start_f / fr
+                strength = strengths[i] if i < len(strengths) else 1.0
+                
+                lines.append(f"\n[Image {i+1}]")
+                lines.append(f"Time Inserted: {start_s:.2f}s (Frame {start_f:.1f})")
+                lines.append(f"Guide Strength: {strength}")
+                lines.append("-" * 40)
+                
+        audio_segs = [s for s in segs if s.get("type", "audio") == "audio"]
+        audio_segs.sort(key=lambda s: float(s.get("start", 0)))
+        if audio_segs:
+            lines.append("\n--- Audio Segments ---")
+            for i, seg in enumerate(audio_segs):
+                start_f = float(seg.get("start", 0))
+                len_f = float(seg.get("length", 0))
+                start_s = start_f / fr
+                len_s = len_f / fr
+                file_name = seg.get("fileName", "Unknown")
+                lines.append(f"\n[Audio {i+1}] {file_name}")
+                lines.append(f"Time: {start_s:.2f}s (Frame {start_f:.1f}) | Duration: {len_s:.2f}s")
+                lines.append("-" * 40)
+                
+    except Exception as e:
+        lines.append(f"\n[Note: Could not parse detailed timeline JSON for images/audio. Error: {e}]")
+        
+    return "\n".join(lines)
+
+
+def _execute_comfy_node(node_class, **kwargs):
+    """Executes any ComfyUI node class programmatically by resolving its entrypoint dynamically."""
+    if hasattr(node_class, "execute"):
+        return node_class.execute(**kwargs)
+        
+    node_instance = node_class()
+    func_name = getattr(node_class, "FUNCTION", None)
+    if func_name is None:
+        for candidate in ("generate", "encode", "process", "execute"):
+            if hasattr(node_instance, candidate):
+                func_name = candidate
+                break
+                
+    if func_name is not None:
+        func = getattr(node_instance, func_name)
+        import inspect
+        sig = inspect.signature(func)
+        filtered_kwargs = {}
+        for param in sig.parameters.values():
+            if param.name in kwargs:
+                filtered_kwargs[param.name] = kwargs[param.name]
+            elif param.default is not inspect.Parameter.empty:
+                pass
+            elif param.kind == inspect.Parameter.VAR_KEYWORD:
+                filtered_kwargs.update(kwargs)
+                break
+        return func(**filtered_kwargs)
+    else:
+        raise AttributeError(f"Could not resolve entrypoint for node class {node_class.__name__}")
+
+
+def _unpack(out):
+    """Safely extracts positional returns from ComfyUI API outputs."""
+    try:
+        return out[0], out[1], out[2]
+    except Exception:
+        t = tuple(out)
+        return t[0], t[1], t[2]
+
+
+def _load_image_source(b64_or_url: str, filename: str = None) -> torch.Tensor:
+    if not b64_or_url and not filename:
+        return torch.zeros((1, 512, 512, 3), dtype=torch.float32)
+        
+    if b64_or_url and "view?" in b64_or_url:
+        try:
+            from urllib.parse import urlparse, parse_qs
+            parsed = urlparse(b64_or_url)
+            q = parse_qs(parsed.query)
+            fname = q.get("filename", [None])[0]
+            subfolder = q.get("subfolder", [""])[0]
+            if fname:
+                file_path = os.path.join(folder_paths.get_input_directory(), subfolder, fname)
+                if os.path.exists(file_path):
+                    img = Image.open(file_path).convert("RGB")
+                    arr = np.array(img, dtype=np.float32) / 255.0
+                    return torch.from_numpy(arr).unsqueeze(0)
+        except Exception as e:
+            log.debug(f"[PromptRelay] URL parsing failed for {b64_or_url}: {e}")
+
+    if filename:
+        file_path = os.path.join(folder_paths.get_input_directory(), filename)
+        if os.path.exists(file_path):
+            img = Image.open(file_path).convert("RGB")
+            arr = np.array(img, dtype=np.float32) / 255.0
+            return torch.from_numpy(arr).unsqueeze(0)
+
+    if b64_or_url:
+        try:
+            b64_str = b64_or_url
+            if "," in b64_str:
+                b64_str = b64_str.split(",", 1)[1]
+            img_bytes = base64.b64decode(b64_str)
+            img = Image.open(_io.BytesIO(img_bytes)).convert("RGB")
+            arr = np.array(img, dtype=np.float32) / 255.0
+            return torch.from_numpy(arr).unsqueeze(0)
+        except Exception as e:
+            log.debug(f"[PromptRelay] Base64 decoding failed: {e}")
+            
+    return torch.zeros((1, 512, 512, 3), dtype=torch.float32)
+
+
 class LTXDirector(io.ComfyNode):
     """WYSIWYG timeline variant — segments and lengths come from a visual editor in the node UI."""
 
@@ -950,6 +1168,11 @@ class LTXDirector(io.ComfyNode):
                     "override_audio", default=False, optional=True,
                     tooltip="Use the audio from the IC-LoRA video instead of using the audio track.",
                 ),
+                io.Conditioning.Input("negative", optional=True, tooltip="Optional. Connect your negative prompt conditioning here. Highly recommended for Licon MSR to prevent noise artifacts."),
+                io.Vae.Input("vae", optional=True, tooltip="Optional. Connect the LTX Autoencoder/VAE here to natively encode the MSR visual reference slideshow into the latent prefix."),
+                io.Combo.Input("reference_mode", options=["Ghost Mask (End)", "Licon MSR (Prefix)"], default="Ghost Mask (End)", tooltip="Choose whether to hide the references at the end with attention masks (Ghost Mask) or stack them sequentially at the beginning (Licon MSR Prefix) for the MSR LoRA."),
+                io.Float.Input("reference_strength", default=1.0, min=0.0, max=5.0, step=0.05, optional=True, tooltip="Guide strength for the reference images."),
+                io.Boolean.Input("save_prompts_to_file", default=False, optional=True, tooltip="Save the timeline prompts and parameters to a text file in your ComfyUI output directory during execution."),
             ],
             outputs=[
                 io.Model.Output(display_name="model"),
@@ -969,7 +1192,9 @@ class LTXDirector(io.ComfyNode):
                 frame_rate=24, display_mode="seconds",
                 custom_width=768, custom_height=512, resize_method="maintain aspect ratio",
                 divisible_by=32, img_compression=0, audio_vae=None, optional_latent=None,
-                use_custom_audio=False, inpaint_audio=True, use_custom_motion=True, override_audio=False) -> io.NodeOutput:
+                use_custom_audio=False, inpaint_audio=True, use_custom_motion=True, override_audio=False,
+                negative=None, vae=None, reference_mode="Ghost Mask (End)",
+                reference_strength=1.0, save_prompts_to_file=False) -> io.NodeOutput:
 
         # Parse timeline data
         try:

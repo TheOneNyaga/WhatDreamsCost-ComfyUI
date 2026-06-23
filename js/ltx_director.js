@@ -2770,6 +2770,9 @@ class TimelineEditor {
     propContainer.style.marginBottom = "5px"; // Add some spacing between the two prompt boxes
     this.propContainer = propContainer;
 
+    // --- MSR character reference slots ---
+    this.createCharacterSlots(propContainer);
+
     if (this.node.properties.globalPropHeight === undefined && this.timeline.globalPropHeight !== undefined) {
       this.node.properties.globalPropHeight = this.timeline.globalPropHeight;
     }
@@ -11179,6 +11182,264 @@ class TimelineEditor {
       this._playLoopId = null;
     }
     this.updatePlayerUI();
+  }
+
+  createCharacterSlots(parent) {
+    const container = document.createElement("div");
+    container.className = "pr-characters-container";
+    
+    if (!this.timeline.characters) {
+      this.timeline.characters = [
+        { images: [], description: "" },
+        { images: [], description: "" },
+        { images: [], description: "" }
+      ];
+    }
+    
+    this.characterSlots = [];
+    
+    for (let i = 0; i < 3; i++) {
+      const slot = document.createElement("div");
+      slot.className = "pr-character-slot";
+      slot.dataset.index = i;
+      
+      slot.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        e.stopPropagation(); // Stop timeline ghost blocks from appearing when dropping reference sheets
+        slot.classList.add("drag-over");
+      });
+      
+      slot.addEventListener("dragleave", (e) => {
+        e.stopPropagation();
+        slot.classList.remove("drag-over");
+      });
+      
+      slot.addEventListener("drop", (e) => {
+        e.preventDefault();
+        e.stopPropagation(); // Stop target placement logic on sheets
+        slot.classList.remove("drag-over");
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          Array.from(e.dataTransfer.files).forEach(f => this.handleCharacterImageUpload(f, i));
+        }
+      });
+      
+      slot.addEventListener("click", (e) => {
+        if (e.target.closest(".pr-character-delete") || 
+            e.target.closest(".pr-character-validate-btn") || 
+            e.target.closest(".pr-character-desc")) return;
+        
+        const fi = document.createElement("input");
+        fi.type = "file";
+        fi.accept = "image/*";
+        fi.multiple = true;
+        fi.addEventListener("change", (ev) => {
+          if (ev.target.files) {
+            Array.from(ev.target.files).forEach(f => this.handleCharacterImageUpload(f, i));
+          }
+        });
+        fi.click();
+      });
+      
+      container.appendChild(slot);
+      this.characterSlots.push(slot);
+    }
+    
+    parent.appendChild(container);
+    this.updateCharacterSlotsUI();
+  }
+
+  handleCharacterImageUpload(file, idx) {
+    if (!file.type.startsWith("image/")) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const imgObj = new Image();
+      imgObj.onload = () => {
+        const maxDim = 1536; // Increased from 512 to 1536 to preserve high-resolution details [1.3.5]
+        let w = imgObj.width;
+        let h = imgObj.height;
+        if (w > maxDim || h > maxDim) {
+          if (w > h) {
+            h = Math.round((h * maxDim) / w);
+            w = maxDim;
+          } else {
+            w = Math.round((w * maxDim) / h);
+            h = maxDim;
+          }
+        }
+        
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(imgObj, 0, 0, w, h);
+        
+        // Increased compression quality parameter to 95% to preserve maximum details [1.3.5]
+        const downscaledB64 = canvas.toDataURL("image/jpeg", 0.95);
+        
+        if (!this.timeline.characters[idx].images) {
+          this.timeline.characters[idx].images = [];
+        }
+        if (this.timeline.characters[idx].images.length >= 2) {
+          this.timeline.characters[idx].images.shift();
+        }
+        
+        this.timeline.characters[idx].images.push({ b64: downscaledB64, name: file.name });
+        this.updateCharacterSlotsUI();
+        this.commitChanges();
+      };
+      imgObj.src = e.target.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  updateCharacterSlotsUI() {
+    if (!this.characterSlots) return;
+    
+    if (!this.timeline.characters) {
+      this.timeline.characters = [
+        { images: [], description: "" },
+        { images: [], description: "" },
+        { images: [], description: "" }
+      ];
+    }
+    
+    for (let i = 0; i < 3; i++) {
+      const slot = this.characterSlots[i];
+      const data = this.timeline.characters[i] || { images: [], description: "" };
+      slot.innerHTML = ""; 
+      
+      if (data.images && data.images.length > 0) {
+        const previewsRow = document.createElement("div");
+        previewsRow.className = "pr-character-previews-row";
+
+        data.images.forEach((imgData, imgIdx) => {
+          const imgWrapper = document.createElement("div");
+          imgWrapper.className = "pr-character-preview-wrapper";
+          
+          const img = document.createElement("img");
+          img.className = "pr-character-preview";
+          img.src = imgData.b64;
+          imgWrapper.appendChild(img);
+
+          const delBtn = document.createElement("button");
+          delBtn.className = "pr-character-delete";
+          delBtn.innerHTML = ICONS.close;
+          delBtn.title = "Delete Image";
+          delBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (this.timeline.characters[i] && this.timeline.characters[i].images) {
+              this.timeline.characters[i].images.splice(imgIdx, 1);
+              this.updateCharacterSlotsUI();
+              this.commitChanges();
+            }
+          });
+          imgWrapper.appendChild(delBtn);
+          previewsRow.appendChild(imgWrapper);
+        });
+
+        const valBtn = document.createElement("button");
+        valBtn.className = "pr-character-validate-btn";
+        valBtn.textContent = data.description ? "Re-Analyze" : "Analyze";
+        valBtn.title = "Run Gemma 4 Multimodal Analysis";
+        valBtn.style.left = "50%";
+        valBtn.style.transform = "translateX(-50%)";
+        
+        valBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          this.runGemmaAnalysis(i, valBtn);
+        });
+        previewsRow.appendChild(valBtn);
+        
+        slot.appendChild(previewsRow);
+
+        const descInput = document.createElement("textarea");
+        descInput.className = "pr-character-desc";
+        descInput.value = data.description || "";
+        descInput.placeholder = "manual description...";
+        descInput.addEventListener("input", () => {
+          this.timeline.characters[i].description = descInput.value;
+          this.commitChanges();
+        });
+        descInput.addEventListener("click", (e) => {
+          e.stopPropagation(); 
+        });
+        slot.appendChild(descInput);
+      } else {
+        const label = document.createElement("div");
+        label.className = "pr-character-label";
+        label.textContent = `@char${i+1}`;
+        
+        const placeholder = document.createElement("div");
+        placeholder.className = "pr-character-placeholder";
+        placeholder.innerHTML = `${ICONS.upload}<br>Drop Sheet`;
+        
+        slot.appendChild(label);
+        slot.appendChild(placeholder);
+      }
+    }
+  }
+
+  async runGemmaAnalysis(idx, btn) {
+    if (btn.classList.contains("loading")) return;
+    
+    btn.classList.add("loading");
+    btn.textContent = "Analyzing...";
+    
+    let clip_name = "";
+    try {
+      const inputs = this.node.inputs || [];
+      const clipLink = inputs.find(i => i.name === "clip")?.link;
+      if (clipLink) {
+        const linkInfo = window.app.graph.links[clipLink];
+        if (linkInfo) {
+          const originNode = window.app.graph.getNodeById(linkInfo.origin_id);
+          if (originNode) {
+            const widgets = originNode.widgets || [];
+            const modelWidget = widgets.find(w => 
+              w.name === "clip_name" || w.name === "clip_name_1" || 
+              w.name === "clip_name_2" || w.name === "clip" || w.name === "model_name"
+            );
+            if (modelWidget) {
+              clip_name = modelWidget.value;
+            }
+          }
+        }
+      }
+    } catch (e) {
+      console.warn("[PromptRelay] Could not traverse graph to find CLIPLoader name", e);
+    }
+    
+    const b64_images = (this.timeline.characters[idx].images || []).map(img => img.b64);
+
+    try {
+      const resp = await api.fetchApi("/ltx_director/analyze_character", {
+        method: "POST",
+        body: JSON.stringify({
+          clip_name: clip_name,
+          image_b64: b64_images,
+          char_index: idx
+        })
+      });
+      
+      const result = await resp.json();
+      if (result.status === "success") {
+        this.timeline.characters[idx].description = result.description;
+        btn.textContent = "Success!";
+        setTimeout(() => {
+          this.updateCharacterSlotsUI();
+          this.commitChanges();
+        }, 1500);
+      } else {
+        alert("Gemma Analysis Error: " + result.message);
+        btn.classList.remove("loading");
+        btn.textContent = "Analyze";
+      }
+    } catch (err) {
+      console.error("[PromptRelay] Gemma analysis request failed", err);
+      alert("Request failed. Is your server running?");
+      btn.classList.remove("loading");
+      btn.textContent = "Analyze";
+    }
   }
 }
 

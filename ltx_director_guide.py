@@ -340,7 +340,7 @@ class LTXDirectorGuide:
         # MSR mode: Director handed us raw refs; inject at THIS node's resolution.
         _msr = guide_data.get("msr") if guide_data else None
         if _msr is not None:
-            return cls._inject_msr(positive, negative, vae, latent_image, noise_mask, _msr)
+            return cls._inject_msr(positive, negative, vae, latent_image, noise_mask, _msr, model)
         initial_latent_length = int(latent_length)
 
         # Parse timeline JSON to see if retake mode is active in UI
@@ -605,7 +605,7 @@ class LTXDirectorGuide:
         return (positive, negative, {"samples": latent_image, "noise_mask": noise_mask}, model, float(latent_downscale_factor))
 
     @classmethod
-    def _inject_msr(cls, positive, negative, vae, latent_image, noise_mask, msr, msr_strength=0.0):
+    def _inject_msr(cls, positive, negative, vae, latent_image, noise_mask, msr, model=None, msr_strength=0.0):
         """Inject the Licon MSR references at this node's current resolution."""
         from nodes import NODE_CLASS_MAPPINGS
         from .ltx_director import _execute_comfy_node, _unpack
@@ -659,7 +659,8 @@ class LTXDirectorGuide:
                 image=kf, frame_idx=0, strength=strength,
             ))
 
-        return io.NodeOutput(positive, negative, latent)
+        # MSR guide: 5-output contract (positive, negative, latent, model, latent_downscale_factor)
+        return (positive, negative, latent, model, float(downscale))
 
 
 def _conditioning_get_any_value(conditioning, key, default=None):

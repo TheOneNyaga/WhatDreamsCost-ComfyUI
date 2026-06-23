@@ -692,7 +692,12 @@ function parseInitial(jsonStr) {
     retakeStrength: 1.0,
     retakeVideo: null,
     normalStartFrame: 0,
-    normalDurationFrames: 120
+    normalDurationFrames: 120,
+    characters: [
+      { images: [], description: "" },
+      { images: [], description: "" },
+      { images: [], description: "" }
+    ]
   };
   try {
     if (jsonStr) {
@@ -715,6 +720,22 @@ function parseInitial(jsonStr) {
       if (p.retakeVideo !== undefined) parsed.retakeVideo = p.retakeVideo;
       if (p.normalStartFrame !== undefined) parsed.normalStartFrame = p.normalStartFrame;
       if (p.normalDurationFrames !== undefined) parsed.normalDurationFrames = p.normalDurationFrames;
+      if (Array.isArray(p.characters)) {
+        parsed.characters = p.characters;
+        while (parsed.characters.length < 3) {
+          parsed.characters.push({ images: [], description: "" });
+        }
+        parsed.characters.forEach(c => {
+          if (c) {
+            if (!c.images) c.images = [];
+            if (c.imageB64) {
+              c.images.push({ b64: c.imageB64, name: c.fileName || "" });
+              delete c.imageB64;
+              delete c.fileName;
+            }
+          }
+        });
+      }
       if (Array.isArray(p.segments)) {
         parsed.segments = p.segments.map(s => {
           const { imgObj, videoEl, _isSeeking, thumbnails, _extractingThumbs, _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _blobUrl, ...rest } = s;
@@ -8865,7 +8886,8 @@ class TimelineEditor {
       audioSegments: (this.timeline.audioSegments || []).map(s => {
         const { _sSecs, _lSecs, _tSecs, _dSecs, _uploading, _decoding, _blobUrl, _audioBuffer, ...rest } = s;
         return rest;
-      })
+      }),
+      characters: (this.timeline.characters || []).map(c => ({ ...c }))
     };
 
     const jsonStr = JSON.stringify(toSave);

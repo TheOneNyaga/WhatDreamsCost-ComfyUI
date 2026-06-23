@@ -1471,7 +1471,7 @@ class LTXDirector(io.ComfyNode):
                 _selected = char_images  # fallback: no tags, or tagged slots had no image
             log.info("[PromptRelay] MSR slideshow subjects: referenced slots=%s, images=%d", _referenced_slots, len(_selected))
             identity_images = [
-                _resize_image(c, derived_w, derived_h, resize_method, divisible_by)
+                _resize_image(c, derived_w, derived_h, "pad", divisible_by)  # MSR slideshow: forced uniform dims
                 for c in _selected
             ]
 
@@ -1487,7 +1487,7 @@ class LTXDirector(io.ComfyNode):
             if scene_images:
                 bg_slide = scene_images[0]
                 if bg_slide.shape[1] != derived_h or bg_slide.shape[2] != derived_w:
-                    bg_slide = _resize_image(bg_slide, derived_w, derived_h, resize_method, divisible_by)
+                    bg_slide = _resize_image(bg_slide, derived_w, derived_h, "pad", divisible_by)
             else:
                 bg_slide = torch.zeros((1, derived_h, derived_w, 3), dtype=torch.float32)
 

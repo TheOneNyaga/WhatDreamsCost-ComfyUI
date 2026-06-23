@@ -7,6 +7,7 @@ const BLOCK_HEIGHT = 160; // Increased to make the image timeline area much tall
 const AUDIO_TRACK_HEIGHT = 80;
 const MOTION_TRACK_HEIGHT = 80; // used as Motion Guide track height
 const CANVAS_HEIGHT = RULER_HEIGHT + BLOCK_HEIGHT + MOTION_TRACK_HEIGHT + AUDIO_TRACK_HEIGHT;
+const CHARACTERS_ROW_HEIGHT = 140; // reserved vertical space for the MSR character-slot row
 const HANDLE_HIT_PX = 14;
 const MIN_SEGMENT_LENGTH = 6;
 const MAX_THUMBNAIL_DIM = 512; // Increased to maintain quality for taller images
@@ -2770,9 +2771,6 @@ class TimelineEditor {
     propContainer.style.marginBottom = "5px"; // Add some spacing between the two prompt boxes
     this.propContainer = propContainer;
 
-    // --- MSR character reference slots ---
-    this.createCharacterSlots(propContainer);
-
     if (this.node.properties.globalPropHeight === undefined && this.timeline.globalPropHeight !== undefined) {
       this.node.properties.globalPropHeight = this.timeline.globalPropHeight;
     }
@@ -3779,6 +3777,9 @@ class TimelineEditor {
     this.wrapper.appendChild(controlsGroup);
     this.wrapper.appendChild(propContainer);
     this.wrapper.appendChild(this.globalPropContainer);
+
+    // --- MSR character reference slots (own row, below prompts) ---
+    this.createCharacterSlots(this.wrapper);
 
     this.container.appendChild(this.wrapper);
   }
@@ -11609,7 +11610,7 @@ app.registerExtension({
           const propH = self._timelineEditor ? (self._timelineEditor.propHeight || 90) : 90;
           const globalPropH = self._timelineEditor ? (self._timelineEditor.globalPropHeight || 60) : 60;
           const nodeWidth = self.size?.[0] || width || 1375;
-          return [Math.max(10, nodeWidth - 30), canvasH + propH + globalPropH + 160];
+          return [Math.max(10, nodeWidth - 30), canvasH + propH + globalPropH + 160 + CHARACTERS_ROW_HEIGHT];
         };
 
         setTimeout(() => {
